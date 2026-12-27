@@ -1,8 +1,9 @@
-// API keys Vercel > Settings > Environment Variables se aati hain.
-// GEMINI_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY (ek se zyada keys: comma se alag karein)
+// Sirf Groq. Key: Vercel > Settings > Environment Variables > GROQ_API_KEY
+// (ek se zyada keys: comma se alag karein)
 const FIREBASE_WEB_KEY = 'AIzaSyDxQU5aWXz_u9gaOrG-QuJ57Hpq5OZC89E'; // public web key (secret nahi)
-const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
-const CODE_MODEL = 'gemini-3.1-pro-preview';
+const MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']; // pehla fail ho to doosra
+const MAX_INPUT_CHARS = 12000; // Groq free tier ki per-minute token limit chhoti hai
+const MAX_OUTPUT_TOKENS = 4096;
 
 const list = v => String(v || '').split(/[\s,]+/).filter(Boolean);
 const reply = (status, error) => Response.json({ error }, { status });
@@ -17,25 +18,26 @@ async function loggedIn(request) {
   return r.ok;
 }
 
-function gemini(key, model, system, msgs, signal) {
-  return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
-    method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+function groq(key, model, system, msgs, signal) {
+  return fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
     body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: msgs.map(m => ({ role: m.role === 'user' ? 'user' : 'model', parts: [{ text: m.text }] })),
-      generationConfig: { temperature: 0.7, maxOutputTokens: 16384 }
+      model, stream: true, max_completion_tokens: MAX_OUTPUT_TOKENS, reasoning_effort: 'low', include_reasoning: false,
+      messages: [{ role: 'system', content: system }, ...msgs.map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }))]
     })
   });
 }
 
-function openaiStyle(url, key, model, system, msgs, signal) {
-  return fetch(url, {
-    method: 'POST', signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-    body: JSON.stringify({
-      model, stream: true, max_tokens: 8192,
-      messages: [{ role: 'system', content: system }, ...msgs.map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }))]
-    })
-  });
+// Naye messages pehle rakhta hai; purane ya bohat lambe hisse kat jate hain.
+function trim(msgs) {
+  const out = [];
+  let room = MAX_INPUT_CHARS;
+  for (let i = msgs.length - 1; i >= 0 && room > 0; i--) {
+    const text = msgs[i].text.slice(0, room);
+    out.unshift({ role: msgs[i].role, text });
+    room -= text.length;
+  }
+  return out;
 }
 
 // Provider ke SSE ko ek simple format mein badalta hai: data: {"t":"..."}
@@ -49,8 +51,7 @@ async function* textChunks(body) {
     for (const line of lines) {
       if (!line.startsWith('data:')) continue;
       try {
-        const d = JSON.parse(line.slice(5));
-        const t = d.choices?.[0]?.delta?.content ?? (d.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+        const t = JSON.parse(line.slice(5)).choices?.[0]?.delta?.content;
         if (t) yield t;
       } catch { /* [DONE] ya adhoori line */ }
     }
@@ -68,19 +69,12 @@ export default {
       .filter(m => m && typeof m.text === 'string').map(m => ({ role: m.role, text: m.text.slice(0, 90000) }));
     if (!msgs.length) return reply(400, 'bad request');
     const system = String(input.system || '').slice(0, 8000);
-    const provider = input.provider;
-    const want = p => !['gemini', 'openai', 'openrouter'].includes(provider) || provider === p;
-    const isCode = /\b(code|html|css|javascript|python|react|api|function|bug|error|script|website|app)\b|```/i.test(msgs.at(-1).text);
+    const recent = trim(msgs);
 
     const tries = [];
-    const env = process.env;
-    if (want('gemini')) for (const k of list(env.GEMINI_API_KEY))
-      for (const m of [...(isCode ? [CODE_MODEL] : []), ...GEMINI_MODELS]) tries.push(['Gemini ' + m, () => gemini(k, m, system, msgs, request.signal)]);
-    if (want('openai')) for (const k of list(env.OPENAI_API_KEY))
-      tries.push(['OpenAI', () => openaiStyle('https://api.openai.com/v1/chat/completions', k, 'gpt-4o-mini', system, msgs, request.signal)]);
-    if (want('openrouter')) for (const k of list(env.OPENROUTER_API_KEY))
-      tries.push(['OpenRouter', () => openaiStyle('https://openrouter.ai/api/v1/chat/completions', k, 'openai/gpt-4o-mini', system, msgs, request.signal)]);
-    if (!tries.length) console.error('Koi API key nahi mili. Vercel Environment Variables check karein, phir Redeploy karein.');
+    for (const k of list(process.env.GROQ_API_KEY))
+      for (const m of MODELS) tries.push(['Groq ' + m, () => groq(k, m, system, recent, request.signal)]);
+    if (!tries.length) console.error('GROQ_API_KEY nahi mili. Vercel Environment Variables check karein, phir Redeploy karein.');
 
     for (const [name, run] of tries) {
       try {
